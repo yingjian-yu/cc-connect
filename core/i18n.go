@@ -503,6 +503,7 @@ const (
 	MsgWsCloneProgress   MsgKey = "ws_clone_progress"
 	MsgWsCloneSuccess    MsgKey = "ws_clone_success"
 	MsgWsCloneFailed     MsgKey = "ws_clone_failed"
+	MsgContextLimitReset MsgKey = "context_limit_reset"
 )
 
 var messages = map[MsgKey]map[Language]string{
@@ -3333,6 +3334,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "❌ 克隆倉庫失敗: %v",
 		LangJapanese:           "❌ リポジトリのクローンに失敗しました: %v",
 		LangSpanish:            "❌ Error al clonar repositorio: %v",
+	},
+	MsgContextLimitReset: {
+		LangEnglish:            "⚠️ Context limit exceeded. Session history cleared. Please send your message again.",
+		LangChinese:            "⚠️ 对话上下文超限，已自动清空历史。请重新发送消息。",
+		LangTraditionalChinese: "⚠️ 對話上下文超限，已自動清空歷史。請重新發送訊息。",
+		LangJapanese:           "⚠️ コンテキスト制限を超えました。セッション履歴をクリアしました。メッセージを再送してください。",
+		LangSpanish:            "⚠️ Límite de contexto excedido. Historial de sesión borrado. Por favor, reenvía tu mensaje.",
 	},
 }
 

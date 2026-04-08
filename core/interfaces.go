@@ -405,3 +405,9 @@ type CommandRegistrar interface {
 type ChannelNameResolver interface {
 	ResolveChannelName(channelID string) (string, error)
 }
+
+// ProgressCardSender is an optional interface for platforms that support
+// sending progress cards to show long-running task status (e.g. DingTalk).
+type ProgressCardSender interface {
+	SendProgressCard(ctx context.Context, replyCtx any, title string, currentTool string, toolCount int, status string) error
+}

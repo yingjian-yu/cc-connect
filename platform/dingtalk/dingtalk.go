@@ -433,6 +433,78 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 	return p.Reply(ctx, rctx, content)
 }
 
+// SendProgressCard sends a progress card message showing tool execution status.
+// This is used to display a cleaner, more user-friendly view of long-running tasks.
+func (p *Platform) SendProgressCard(ctx context.Context, rctx any, title string, currentTool string, toolCount int, status string) error {
+	rc, ok := rctx.(replyContext)
+	if !ok {
+		return fmt.Errorf("dingtalk: SendProgressCard: invalid reply context type %T", rctx)
+	}
+
+	// Build markdown card with progress info
+	cardText := buildProgressCardMarkdown(title, currentTool, toolCount, status)
+
+	payload := map[string]any{
+		"msgtype":  "markdown",
+		"markdown": map[string]string{"title": title, "text": cardText},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("dingtalk: marshal progress card: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rc.sessionWebhook, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("dingtalk: create progress card request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := core.HTTPClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("dingtalk: send progress card: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("dingtalk: progress card returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// buildProgressCardMarkdown creates a markdown formatted progress card
+func buildProgressCardMarkdown(title, currentTool string, toolCount int, status string) string {
+	// Status emoji
+	statusEmoji := "⏳"
+	if status == "running" {
+		statusEmoji = "🔄"
+	} else if status == "completed" {
+		statusEmoji = "✅"
+	} else if status == "error" {
+		statusEmoji = "❌"
+	}
+
+	var sb strings.Builder
+	sb.WriteString("## ")
+	sb.WriteString(statusEmoji)
+	sb.WriteString(" ")
+	sb.WriteString(title)
+	sb.WriteString("\n\n")
+
+	if toolCount > 0 {
+		sb.WriteString("**处理进度**:\n")
+		sb.WriteString(fmt.Sprintf("- 已执行工具：%d 个\n", toolCount))
+	}
+
+	if currentTool != "" {
+		sb.WriteString(fmt.Sprintf("- 当前操作：%s\n", currentTool))
+	}
+
+	sb.WriteString("\n")
+	sb.WriteString("*请稍候，正在处理中...*")
+
+	return sb.String()
+}
+
 // SendImage uploads and sends an image via DingTalk oToMessages API.
 // Implements core.ImageSender.
 func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttachment) error {

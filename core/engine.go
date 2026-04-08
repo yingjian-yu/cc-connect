@@ -32,11 +32,12 @@ const (
 // Slow-operation thresholds. Operations exceeding these durations produce a
 // slog.Warn so operators can quickly pinpoint bottlenecks.
 const (
-	slowPlatformSend    = 2 * time.Second  // platform Reply / Send
-	slowAgentStart      = 5 * time.Second  // agent.StartSession
-	slowAgentClose      = 3 * time.Second  // agentSession.Close
-	slowAgentSend       = 2 * time.Second  // agentSession.Send
-	slowAgentFirstEvent = 15 * time.Second // time from send to first agent event
+	slowPlatformSend     = 2 * time.Second  // platform Reply / Send
+	slowAgentStart       = 5 * time.Second // agent.StartSession
+	slowAgentClose       = 3 * time.Second // agentSession.Close
+	slowAgentSend        = 2 * time.Second // agentSession.Send
+	slowAgentFirstEvent  = 15 * time.Second
+	progressCardInterval  = 10 * time.Second // minimum interval between progress card updates
 )
 
 // VersionInfo is set by main at startup so that /version works.
@@ -187,6 +188,9 @@ type Engine struct {
 	autoCompressEnabled   bool
 	autoCompressMaxTokens int
 	autoCompressMinGap    time.Duration
+
+	// Auto-reset on context limit
+	autoResetOnContextLimit bool
 
 	// Multi-workspace mode
 	multiWorkspace    bool
@@ -398,6 +402,16 @@ func estimateTokensWithPendingAssistant(entries []HistoryEntry, pendingAssistant
 	return (count + 3) / 4
 }
 
+// isContextLimitError checks if the error indicates context/token limit exceeded.
+func isContextLimitError(errMsg string) bool {
+	lower := strings.ToLower(errMsg)
+	return strings.Contains(lower, "context limit exceeded") ||
+		strings.Contains(lower, "prompt is too long") ||
+		strings.Contains(lower, "token limit") ||
+		strings.Contains(lower, "max_tokens") ||
+		strings.Contains(lower, "context window")
+}
+
 // SetAutoCompressConfig configures automatic context compression.
 func (e *Engine) SetAutoCompressConfig(enabled bool, maxTokens int, minGap time.Duration) {
 	e.autoCompressEnabled = enabled
@@ -406,6 +420,11 @@ func (e *Engine) SetAutoCompressConfig(enabled bool, maxTokens int, minGap time.
 		minGap = 30 * time.Minute
 	}
 	e.autoCompressMinGap = minGap
+}
+
+// SetAutoResetOnContextLimit configures automatic session reset when context limit is exceeded.
+func (e *Engine) SetAutoResetOnContextLimit(enabled bool) {
+	e.autoResetOnContextLimit = enabled
 }
 
 // SetInjectSender controls whether sender identity (platform and user ID) is
@@ -2056,6 +2075,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	waitStart := time.Now()
 	firstEventLogged := false
 	triggerAutoCompress := false
+	lastProgressCardTime := time.Time{} // zero time: send first card immediately
 
 	// stopTyping tracks the current turn's typing indicator so it can be
 	// stopped when a queued message starts a new turn.
@@ -2178,27 +2198,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if previewActive {
 					sp.detachPreview() // keep frozen preview visible as permanent message
 				}
-				toolInput := event.ToolInput
-				var formattedInput string
-				if toolInput == "" {
-					formattedInput = ""
-				} else if strings.Contains(toolInput, "```") {
-					// Already contains code blocks (pre-formatted by agent) — use as-is
-					formattedInput = toolInput
-				} else if strings.Contains(toolInput, "\n") || utf8.RuneCountInString(toolInput) > 200 {
-					lang := toolCodeLang(event.ToolName, toolInput)
-					formattedInput = fmt.Sprintf("```%s\n%s\n```", lang, toolInput)
-				} else {
-					switch event.ToolName {
-					case "shell", "run_shell_command", "Bash":
-						formattedInput = fmt.Sprintf("```bash\n%s\n```", toolInput)
-					default:
-						formattedInput = fmt.Sprintf("`%s`", toolInput)
-					}
-				}
-				toolMsg := fmt.Sprintf(e.i18n.T(MsgTool), toolCount, event.ToolName, formattedInput)
-				for _, chunk := range SplitMessageCodeFenceAware(toolMsg, maxPlatformMessageLen) {
-					e.send(p, replyCtx, chunk)
+
+				// Use progress card for better UX, but only every 10 seconds
+				now := time.Now()
+				if lastProgressCardTime.IsZero() || now.Sub(lastProgressCardTime) >= progressCardInterval {
+					e.sendProgressCard(p, replyCtx, "正在处理", event.ToolName, toolCount, "running")
+					lastProgressCardTime = now
 				}
 			}
 
@@ -2515,6 +2520,27 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			sp.discard()
 			if event.Error != nil {
 				slog.Error("agent error", "error", event.Error)
+
+				// Check for context limit exceeded error and auto-reset if enabled
+				errMsg := event.Error.Error()
+				if e.autoResetOnContextLimit && isContextLimitError(errMsg) {
+					slog.Info("context limit exceeded, auto-resetting session", "session_key", sessionKey)
+
+					// Clear history and reset agent session ID
+					session.ClearHistory()
+					session.SetAgentSessionID("", "")
+
+					// Clean up the current agent session
+					e.cleanupInteractiveState(sessionKey, state)
+
+					// Notify user
+					e.send(p, replyCtx, e.i18n.T(MsgContextLimitReset))
+
+					// Save session state
+					sessions.Save()
+					return
+				}
+
 				e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), event.Error))
 			}
 			// Only drop queued messages if the agent session is dead.
@@ -5627,6 +5653,49 @@ func (e *Engine) reply(p Platform, replyCtx any, content string) {
 	if elapsed := time.Since(start); elapsed >= slowPlatformSend {
 		slog.Warn("slow platform reply", "platform", p.Name(), "elapsed", elapsed, "content_len", len(content))
 	}
+}
+
+// sendProgressCard sends a progress card if the platform supports it,
+// otherwise falls back to plain text message.
+func (e *Engine) sendProgressCard(p Platform, replyCtx any, title string, currentTool string, toolCount int, status string) {
+	if pcs, ok := p.(ProgressCardSender); ok {
+		start := time.Now()
+		if err := pcs.SendProgressCard(e.ctx, replyCtx, title, currentTool, toolCount, status); err != nil {
+			slog.Debug("progress card send failed, falling back to text", "platform", p.Name(), "error", err)
+			// Fallback to plain text
+			e.sendProgressText(p, replyCtx, title, currentTool, toolCount, status)
+		}
+		if elapsed := time.Since(start); elapsed >= slowPlatformSend {
+			slog.Warn("slow progress card send", "platform", p.Name(), "elapsed", elapsed)
+		}
+	} else {
+		// Platform doesn't support progress cards, send plain text
+		e.sendProgressText(p, replyCtx, title, currentTool, toolCount, status)
+	}
+}
+
+// sendProgressText sends a plain text progress message as fallback.
+func (e *Engine) sendProgressText(p Platform, replyCtx any, title string, currentTool string, toolCount int, status string) {
+	statusEmoji := "⏳"
+	if status == "running" {
+		statusEmoji = "🔄"
+	} else if status == "completed" {
+		statusEmoji = "✅"
+	} else if status == "error" {
+		statusEmoji = "❌"
+	}
+
+	var progressText strings.Builder
+	progressText.WriteString(fmt.Sprintf("*%s %s*\n\n", statusEmoji, title))
+	if toolCount > 0 {
+		progressText.WriteString(fmt.Sprintf("已执行工具：%d 个\n", toolCount))
+	}
+	if currentTool != "" {
+		progressText.WriteString(fmt.Sprintf("当前操作：%s\n", currentTool))
+	}
+	progressText.WriteString("\n_请稍候，正在处理中..._")
+
+	e.send(p, replyCtx, progressText.String())
 }
 
 // replyWithButtons sends a reply with inline buttons if the platform supports it,

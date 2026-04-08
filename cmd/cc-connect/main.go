@@ -345,6 +345,11 @@ func main() {
 			engine.SetAutoCompressConfig(true, maxTokens, minGap)
 		}
 
+		// Wire auto-reset on context limit
+		if proj.AutoResetOnContextLimit != nil && *proj.AutoResetOnContextLimit {
+			engine.SetAutoResetOnContextLimit(true)
+		}
+
 		// Wire sender injection
 		if proj.InjectSender != nil {
 			engine.SetInjectSender(*proj.InjectSender)
@@ -1030,6 +1035,9 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	} else {
 		engine.SetAutoCompressConfig(false, 0, 0)
 	}
+
+	// Reload auto-reset on context limit
+	engine.SetAutoResetOnContextLimit(proj.AutoResetOnContextLimit != nil && *proj.AutoResetOnContextLimit)
 
 	// Reload sender injection
 	engine.SetInjectSender(proj.InjectSender != nil && *proj.InjectSender)
